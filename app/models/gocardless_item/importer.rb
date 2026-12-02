@@ -33,9 +33,20 @@ class GocardlessItem::Importer
 
     Rails.logger.info "GocardlessItem::Importer - Found #{linked_accounts.count} linked accounts to process"
 
-    linked_accounts.each do |gocardless_account|
+    # Fetch every due account first, then store: a pot can only be recognised as a
+    # copy of the current account once both answers are in hand.
+    pulls = linked_accounts.filter_map do |gocardless_account|
       Rails.logger.info "GocardlessItem::Importer - Processing linked account #{gocardless_account.id}"
-      import_account_data(gocardless_account, credentials)
+      fetch_account_data(gocardless_account)
+    end
+
+    mirrored = mirrored_pulls(pulls)
+    pulls.each do |pull|
+      if mirrored.include?(pull)
+        skip_mirrored_pull(pull)
+      else
+        store_account_data(pull)
+      end
     end
 
     gocardless_item.disambiguate_account_names!
@@ -123,15 +134,64 @@ class GocardlessItem::Importer
     # scheduled sync both trigger this, so an account pulled recently is skipped.
     MIN_PULL_INTERVAL = 6.hours
 
-    def import_account_data(gocardless_account, credentials)
+    # One due account's answers from the bank, not yet stored.
+    Pull = Struct.new(:gocardless_account, :balance, :balance_fetched, :transactions, :transactions_fetched, keyword_init: true) do
+      def booked_ids
+        Array(transactions).map { |t| t[:id] }.to_set
+      end
+    end
+
+    def fetch_account_data(gocardless_account)
       last = gocardless_account.last_pulled_at
       if last.present? && last > MIN_PULL_INTERVAL.ago && !force_pull?
         stats["accounts_throttled"] = stats.fetch("accounts_throttled", 0) + 1
-        return
+        return nil
       end
 
-      refresh_balance(gocardless_account)
-      import_transactions(gocardless_account, credentials)
+      pull = Pull.new(gocardless_account: gocardless_account, balance_fetched: false, transactions_fetched: false)
+      fetch_balance(pull)
+      fetch_transactions(pull)
+      pull
+    end
+
+    def store_account_data(pull)
+      gocardless_account = pull.gocardless_account
+      gocardless_account.update!(current_balance: pull.balance) if pull.balance_fetched
+      store_transactions(pull) if pull.transactions_fetched
+      gocardless_account.update_columns(last_pulled_at: Time.current)
+    end
+
+    # Some banks (Monzo through GoCardless, seen Nov 2026) intermittently answer a
+    # pot's endpoints with the current account's balance and transactions. Stored,
+    # that copies every current-account row into each pot and gives the pot the
+    # current account's balance. A pull is a copy when another account on the same
+    # link returned the same non-empty set of transactions and the same balance;
+    # the current account (CACC) is kept and the others are dropped for this pull.
+    # Revolut's exchange legs share an id across currency accounts but never the
+    # whole set and balance, so they are unaffected.
+    def mirrored_pulls(pulls)
+      complete = pulls.select { |p| p.balance_fetched && p.transactions_fetched && p.booked_ids.any? }
+      groups = complete.group_by { |p| [ p.booked_ids, p.balance, p.gocardless_account.currency ] }
+
+      groups.values.select { |g| g.size > 1 }.flat_map do |group|
+        current, others = group.partition { |p| p.gocardless_account.account_type.to_s.casecmp?("CACC") }
+        if current.size == 1
+          others
+        else
+          names = group.map { |p| p.gocardless_account.name }.join(", ")
+          Rails.logger.warn "GocardlessItem::Importer - identical data for #{names}, no single current account to keep; storing all"
+          []
+        end
+      end
+    end
+
+    def skip_mirrored_pull(pull)
+      gocardless_account = pull.gocardless_account
+      Rails.logger.warn "GocardlessItem::Importer - #{gocardless_account.name} returned the current account's data; ignored this pull"
+      stats["accounts_mirrored"] = stats.fetch("accounts_mirrored", 0) + 1
+      register_error(StandardError.new("Bank returned another account's data for this account; ignored"),
+        context: "mirrored", account_id: gocardless_account.id)
+      # Counts as a pull, so the bank's daily allowance is not spent retrying it.
       gocardless_account.update_columns(last_pulled_at: Time.current)
     end
 
@@ -139,11 +199,13 @@ class GocardlessItem::Importer
       ENV["GOCARDLESS_FORCE_PULL"].present?
     end
 
-    def refresh_balance(gocardless_account)
+    def fetch_balance(pull)
+      gocardless_account = pull.gocardless_account
       balances = gocardless_provider.account_balances(gocardless_account.gocardless_account_id)
       stats["api_requests"] = stats.fetch("api_requests", 0) + 1
-      gocardless_account.update!(current_balance: gocardless_account.pick_balance(balances[:balances]))
       write_raw_backup(gocardless_account, "balances", balances)
+      pull.balance = gocardless_account.pick_balance(balances[:balances])
+      pull.balance_fetched = true
     rescue Provider::Gocardless::ConsentExpiredError, Provider::Gocardless::AuthenticationError
       raise
     rescue => e
@@ -180,7 +242,8 @@ class GocardlessItem::Importer
       }
     end
 
-    def import_transactions(gocardless_account, credentials)
+    def fetch_transactions(pull)
+      gocardless_account = pull.gocardless_account
       Rails.logger.info "GocardlessItem::Importer - Fetching transactions for account #{gocardless_account.id}"
 
       begin
@@ -198,21 +261,26 @@ class GocardlessItem::Importer
 
         # Booked only: pending entries get new ids when they settle and would duplicate.
         booked = Array(response.dig(:transactions, :booked))
-        transactions_data = booked.map { |t| normalize_transaction(t) }.reject { |t| t[:id].blank? }
-
-        if transactions_data.any?
-          # Convert SDK objects to hashes and merge with existing
-          transactions_hashes = transactions_data.map { |t| sdk_object_to_hash(t) }
-          merged = merge_transactions(gocardless_account.raw_transactions_payload || [], transactions_hashes)
-          gocardless_account.upsert_gocardless_transactions_snapshot!(merged)
-          stats["transactions_found"] = stats.fetch("transactions_found", 0) + transactions_data.size
-        end
+        pull.transactions = booked.map { |t| normalize_transaction(t) }.reject { |t| t[:id].blank? }
+        pull.transactions_fetched = true
       rescue Provider::Gocardless::ConsentExpiredError, Provider::Gocardless::AuthenticationError
         raise
       rescue => e
         Rails.logger.warn "GocardlessItem::Importer - Failed to fetch transactions: #{e.message}"
         register_error(e, context: "transactions", account_id: gocardless_account.id)
       end
+    end
+
+    def store_transactions(pull)
+      gocardless_account = pull.gocardless_account
+      transactions_data = pull.transactions
+      return if transactions_data.blank?
+
+      # Convert SDK objects to hashes and merge with existing
+      transactions_hashes = transactions_data.map { |t| sdk_object_to_hash(t) }
+      merged = merge_transactions(gocardless_account.raw_transactions_payload || [], transactions_hashes)
+      gocardless_account.upsert_gocardless_transactions_snapshot!(merged)
+      stats["transactions_found"] = stats.fetch("transactions_found", 0) + transactions_data.size
     end
 
     def calculate_transaction_start_date(gocardless_account)
